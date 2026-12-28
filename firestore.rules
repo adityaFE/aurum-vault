@@ -1,0 +1,450 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Aurum Vault (Personal Medal Tracker)
+// ===============================================================
+//
+// This security rules file assumes the following Cloud Firestore
+// (Standard / Enterprise Native Mode) document structures:
+//
+// Collection: users
+// Document ID: {userId} (must match authenticated request.auth.uid)
+// Fields:
+//   - uid: string (required, immutable, must equal userId) - Owner Firebase Auth UID
+//   - email: string (required, max 320 chars) - User email from Auth profile
+//   - displayName: string (required, max 160 chars) - Display name
+//   - photoURL: string (required, max 1024 chars) - Profile avatar URL or empty string
+//   - publicSlug: string (optional, 3..40 chars, ^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$) - Claimed public showcase slug
+//   - updatedAt: number (int|float, required, > 0) - Last profile sync timestamp (ms)
+//
+// Subcollection: users/{userId}/medals
+// Document ID: {medalId} (1..128 chars)
+// Fields:
+//   - id: string (required, immutable, must equal medalId) - Medal identifier
+//   - ownerUid: string (required, immutable, must equal userId) - Owner UID
+//   - title: string (required, 1..160 chars) - Medal title
+//   - event: string (required, 0..200 chars) - Event / competition name
+//   - location: string (required, 0..160 chars) - Event location
+//   - dateEarned: string (required, 0..40 chars) - Date earned string
+//   - category: string (required, 1..80 chars) - Medal category
+//   - tier: string (required, enum: gold|silver|bronze|finisher|special) - Tier
+//   - metric: string (required, 0..120 chars) - Time / score / placement metric
+//   - notes: string (required, 0..2000 chars) - Personal notes
+//   - favorite: bool (required) - Pinned/favorite flag
+//   - isSample: bool (optional) - Whether medal is a seeded sample
+//   - createdAt: number (int|float, required, immutable, > 0) - Creation timestamp (ms)
+//   - updatedAt: number (int|float, required, >= createdAt) - Last update timestamp (ms)
+//   - design: map (required, strict keys) - 3D medal & ribbon configuration:
+//       - shape: string (required, enum: exact|circle|shield|hexagon|octagon|plaque|cutout)
+//       - metalFinish: string (required, enum: gold|silver|bronze|copper|obsidian|emerald)
+//       - edgeStyle: string (required, enum: reeded|smooth|laurel)
+//       - thickness: number (required, 0.04..0.6)
+//       - embossDepth: number (required, 0..1.0)
+//       - ribbonStyle: string (required, enum: olympic|crimson|navy-gold|emerald|obsidian|auto|none)
+//       - ribbonPrimaryColor: string (required, 0..32 chars)
+//       - ribbonSecondaryColor: string (required, 0..32 chars)
+//       - ribbonText: string (optional, 0..200 chars)
+//       - ribbonTextColor: string (optional, 0..32 chars)
+//       - cutoutMode: string (optional, enum: ai|color|none)
+//       - backMode: string (optional, enum: engraved|image)
+//       - backCutoutMode: string (optional, enum: ai|color|none)
+//       - hasBackImage: bool (optional)
+//       - cropConfig: map (required, strict keys: zoom, offsetX, offsetY, rotationDeg, removeBg, bgThreshold)
+//       - backCropConfig: map (optional, strict keys: zoom, offsetX, offsetY, rotationDeg, removeBg, bgThreshold)
+//
+// Subcollection: users/{userId}/medals/{medalId}/faces
+// Document ID: {faceId} (enum: front|back)
+// Fields:
+//   - ownerUid: string (required, immutable, must equal userId) - Owner UID
+//   - medalId: string (required, immutable, must equal medalId) - Parent medal ID
+//   - face: string (required, immutable, must equal faceId) - Face side ('front' or 'back')
+//   - processedDataUrl: string (required, 1..550000 chars, data:image/(png|webp|jpeg);base64,...)
+//   - rawDataUrl: string (optional, 0..650000 chars) - Compressed source photo data URI
+//   - workingDataUrl: string (optional, 0..650000 chars) - Working masked photo data URI
+//   - updatedAt: number (int|float, required, > 0) - Last texture update timestamp (ms)
+//   - Combined image data URL fields are capped at 1,000,000 chars to stay safely below Firestore's 1 MiB limit.
+//
+// Collection: publicShowcases
+// Document ID: {slug} (3..40 chars, ^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$)
+// Fields (strictly NO PII — email/photoURL forbidden):
+//   - slug: string (required, immutable, must equal {slug}) - Public share link slug
+//   - ownerUid: string (required, immutable, must equal request.auth.uid) - Owner UID
+//   - displayTitle: string (required, 1..120 chars) - Public showcase title
+//   - subtitle: string (required, 0..180 chars) - Public showcase subtitle
+//   - theme: string (required, enum: obsidian|stadium|summit|atelier|midnight|ivory) - Scene theme
+//   - layout: string (required, enum: rack|arc|carousel) - Display layout
+//   - isPublic: bool (required) - Whether unauthenticated/third-party get access is enabled
+//   - medalCount: int (required, 0..500) - Published medal count
+//   - createdAt: number (int|float, required, immutable, > 0) - Creation timestamp (ms)
+//   - updatedAt: number (int|float, required, >= createdAt) - Last publish timestamp (ms)
+//
+// Subcollection: publicShowcases/{slug}/medals
+// Document ID: {medalId} (1..128 chars; same strict MedalRecord metadata schema & owner immutability)
+//
+// Subcollection: publicShowcases/{slug}/medals/{medalId}/faces
+// Document ID: {faceId} (enum: front|back; same strict MedalFace texture schema & owner immutability)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if authenticated user owns the path userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify UID hasn't been tampered with on create
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure uid field is owned by userId and not modified on update
+    function uidNotModified(userId) {
+      return !('uid' in resource.data) ||
+        (resource.data.uid == userId &&
+         request.resource.data.uid == resource.data.uid);
+    }
+
+    // Check numeric type (int or float)
+    function isNumber(val) {
+      return val is int || val is float;
+    }
+
+    // Check strictly positive number (> 0; rejects NaN and non-positive values)
+    function isPositiveNumber(val) {
+      return isNumber(val) && val > 0;
+    }
+
+    // Check numeric value within inclusive bounds [minVal, maxVal] (rejects NaN/Infinity)
+    function isNumberInRange(val, minVal, maxVal) {
+      return isNumber(val) && val >= minVal && val <= maxVal;
+    }
+
+    // Validate string length bounds
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate optional string field inside a map
+    function isValidOptionalString(mapData, key, minLen, maxLen) {
+      return !(key in mapData) || isValidString(mapData[key], minLen, maxLen);
+    }
+
+    // Validate face subcollection document ID
+    function isValidFaceId(faceId) {
+      return faceId in ['front', 'back'];
+    }
+
+    // Validate public share link slug format (3..40 lowercase alphanumeric/hyphen, no leading/trailing hyphen)
+    function isValidSlug(slug) {
+      return slug is string &&
+        slug.size() >= 3 &&
+        slug.size() <= 40 &&
+        slug.matches('^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$');
+    }
+
+    // Check if a public showcase exists and is readable (either published or owned by caller)
+    function isPublicShowcaseReadable(slug) {
+      let showcasePath = /databases/$(database)/documents/publicShowcases/$(slug);
+      return isValidSlug(slug) &&
+        exists(showcasePath) &&
+        (
+          get(showcasePath).data.isPublic == true ||
+          (isAuthenticated() && get(showcasePath).data.ownerUid == request.auth.uid)
+        );
+    }
+
+    // Check if authenticated caller owns an existing public showcase document
+    function isPublicShowcaseOwner(slug) {
+      let showcasePath = /databases/$(database)/documents/publicShowcases/$(slug);
+      return isAuthenticated() &&
+        isValidSlug(slug) &&
+        exists(showcasePath) &&
+        get(showcasePath).data.ownerUid == request.auth.uid;
+    }
+
+    // Compute total character length of face texture data URLs to prevent >1 MiB DoS payloads
+    function faceDataUrlTotalSize(data) {
+      return data.processedDataUrl.size() +
+        ('rawDataUrl' in data ? data.rawDataUrl.size() : 0) +
+        ('workingDataUrl' in data ? data.workingDataUrl.size() : 0);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    // Validate /users/{userId} profile document
+    function isValidUser(data, userId) {
+      let requiredFields = ['uid', 'email', 'displayName', 'photoURL', 'updatedAt'];
+      let allowedFields = ['uid', 'email', 'displayName', 'photoURL', 'publicSlug', 'updatedAt'];
+      return data is map &&
+        data.keys().hasAll(requiredFields) &&
+        data.keys().hasOnly(allowedFields) &&
+        data.uid is string && data.uid == userId &&
+        isValidString(data.email, 0, 320) &&
+        isValidString(data.displayName, 0, 160) &&
+        isValidString(data.photoURL, 0, 1024) &&
+        (!('publicSlug' in data) || isValidSlug(data.publicSlug)) &&
+        isPositiveNumber(data.updatedAt);
+    }
+
+    // Validate /publicShowcases/{slug} metadata document (strictly no PII)
+    function isValidPublicShowcase(data, slug, uid) {
+      let requiredFields = [
+        'slug', 'ownerUid', 'displayTitle', 'subtitle', 'theme',
+        'layout', 'isPublic', 'medalCount', 'createdAt', 'updatedAt'
+      ];
+      return isValidSlug(slug) &&
+        data is map &&
+        data.keys().hasAll(requiredFields) &&
+        data.keys().hasOnly(requiredFields) &&
+        data.slug is string && data.slug == slug &&
+        data.ownerUid is string && data.ownerUid == uid &&
+        isValidString(data.displayTitle, 1, 120) &&
+        isValidString(data.subtitle, 0, 180) &&
+        data.theme is string &&
+        data.theme in ['obsidian', 'stadium', 'summit', 'atelier', 'midnight', 'ivory'] &&
+        data.layout is string &&
+        data.layout in ['rack', 'arc', 'carousel'] &&
+        data.isPublic is bool &&
+        data.medalCount is int &&
+        data.medalCount >= 0 &&
+        data.medalCount <= 500 &&
+        isPositiveNumber(data.createdAt) &&
+        isPositiveNumber(data.updatedAt) &&
+        data.updatedAt >= data.createdAt;
+    }
+
+    // Validate cropConfig / backCropConfig nested map
+    function isValidCropConfig(crop) {
+      let requiredFields = ['zoom', 'offsetX', 'offsetY', 'rotationDeg', 'removeBg', 'bgThreshold'];
+      return crop is map &&
+        crop.keys().hasAll(requiredFields) &&
+        crop.keys().hasOnly(requiredFields) &&
+        isNumberInRange(crop.zoom, 0.1, 10.0) &&
+        isNumberInRange(crop.offsetX, -5.0, 5.0) &&
+        isNumberInRange(crop.offsetY, -5.0, 5.0) &&
+        isNumberInRange(crop.rotationDeg, -360, 360) &&
+        crop.removeBg is bool &&
+        isNumberInRange(crop.bgThreshold, 0, 255);
+    }
+
+    // Validate design nested map inside medal metadata
+    function isValidDesign(design) {
+      let requiredFields = [
+        'shape', 'metalFinish', 'edgeStyle', 'thickness', 'embossDepth',
+        'ribbonStyle', 'ribbonPrimaryColor', 'ribbonSecondaryColor', 'cropConfig'
+      ];
+      let allowedFields = [
+        'shape', 'metalFinish', 'edgeStyle', 'thickness', 'embossDepth',
+        'ribbonStyle', 'ribbonPrimaryColor', 'ribbonSecondaryColor',
+        'ribbonText', 'ribbonTextColor', 'cutoutMode', 'backMode',
+        'backCutoutMode', 'hasBackImage', 'cropConfig', 'backCropConfig'
+      ];
+      return design is map &&
+        design.keys().hasAll(requiredFields) &&
+        design.keys().hasOnly(allowedFields) &&
+        design.shape is string &&
+        design.shape in ['exact', 'circle', 'shield', 'hexagon', 'octagon', 'plaque', 'cutout'] &&
+        design.metalFinish is string &&
+        design.metalFinish in ['gold', 'silver', 'bronze', 'copper', 'obsidian', 'emerald'] &&
+        design.edgeStyle is string &&
+        design.edgeStyle in ['reeded', 'smooth', 'laurel'] &&
+        design.ribbonStyle is string &&
+        design.ribbonStyle in ['olympic', 'crimson', 'navy-gold', 'emerald', 'obsidian', 'auto', 'none'] &&
+        isNumberInRange(design.thickness, 0.04, 0.6) &&
+        isNumberInRange(design.embossDepth, 0, 1.0) &&
+        isValidString(design.ribbonPrimaryColor, 0, 32) &&
+        isValidString(design.ribbonSecondaryColor, 0, 32) &&
+        isValidOptionalString(design, 'ribbonText', 0, 200) &&
+        isValidOptionalString(design, 'ribbonTextColor', 0, 32) &&
+        (!('cutoutMode' in design) || (design.cutoutMode is string && design.cutoutMode in ['ai', 'color', 'none'])) &&
+        (!('backMode' in design) || (design.backMode is string && design.backMode in ['engraved', 'image'])) &&
+        (!('backCutoutMode' in design) || (design.backCutoutMode is string && design.backCutoutMode in ['ai', 'color', 'none'])) &&
+        (!('hasBackImage' in design) || design.hasBackImage is bool) &&
+        isValidCropConfig(design.cropConfig) &&
+        (!('backCropConfig' in design) || isValidCropConfig(design.backCropConfig));
+    }
+
+    // Validate /users/{userId}/medals/{medalId} document
+    function isValidMedal(data, medalId, userId) {
+      let requiredFields = [
+        'id', 'ownerUid', 'title', 'event', 'location', 'dateEarned',
+        'category', 'tier', 'metric', 'notes', 'favorite',
+        'createdAt', 'updatedAt', 'design'
+      ];
+      let allowedFields = [
+        'id', 'ownerUid', 'title', 'event', 'location', 'dateEarned',
+        'category', 'tier', 'metric', 'notes', 'favorite', 'isSample',
+        'createdAt', 'updatedAt', 'design'
+      ];
+      return medalId is string && medalId.size() >= 1 && medalId.size() <= 128 &&
+        data is map &&
+        data.keys().hasAll(requiredFields) &&
+        data.keys().hasOnly(allowedFields) &&
+        data.id is string && data.id == medalId &&
+        data.ownerUid is string && data.ownerUid == userId &&
+        isValidString(data.title, 1, 160) &&
+        isValidString(data.event, 0, 200) &&
+        isValidString(data.location, 0, 160) &&
+        isValidString(data.dateEarned, 0, 40) &&
+        isValidString(data.category, 1, 80) &&
+        data.tier is string &&
+        data.tier in ['gold', 'silver', 'bronze', 'finisher', 'special'] &&
+        isValidString(data.metric, 0, 120) &&
+        isValidString(data.notes, 0, 2000) &&
+        data.favorite is bool &&
+        (!('isSample' in data) || data.isSample is bool) &&
+        isPositiveNumber(data.createdAt) &&
+        isPositiveNumber(data.updatedAt) &&
+        data.updatedAt >= data.createdAt &&
+        isValidDesign(data.design);
+    }
+
+    // Enforce immutable fields on medal metadata update
+    function isImmutableMedalFieldsPreserved(userId) {
+      return resource.data.ownerUid == userId &&
+        request.resource.data.ownerUid == resource.data.ownerUid &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        (!('id' in resource.data) || request.resource.data.id == resource.data.id);
+    }
+
+    // Validate /users/{userId}/medals/{medalId}/faces/{faceId} document
+    function isValidMedalFace(data, userId, medalId, faceId) {
+      let requiredFields = ['ownerUid', 'medalId', 'face', 'processedDataUrl', 'updatedAt'];
+      let allowedFields = [
+        'ownerUid', 'medalId', 'face',
+        'rawDataUrl', 'workingDataUrl', 'processedDataUrl', 'updatedAt'
+      ];
+      return isValidFaceId(faceId) &&
+        medalId is string && medalId.size() >= 1 && medalId.size() <= 128 &&
+        data is map &&
+        data.keys().hasAll(requiredFields) &&
+        data.keys().hasOnly(allowedFields) &&
+        data.ownerUid is string && data.ownerUid == userId &&
+        data.medalId is string && data.medalId == medalId &&
+        data.face is string && data.face == faceId &&
+        isValidString(data.processedDataUrl, 1, 550000) &&
+        data.processedDataUrl.matches('^data:image/(png|webp|jpeg);base64,[A-Za-z0-9+/=]+$') &&
+        isValidOptionalString(data, 'rawDataUrl', 0, 650000) &&
+        isValidOptionalString(data, 'workingDataUrl', 0, 650000) &&
+        faceDataUrlTotalSize(data) <= 1000000 &&
+        isPositiveNumber(data.updatedAt);
+    }
+
+    // Enforce immutable fields on medal face texture update
+    function isImmutableMedalFaceFieldsPreserved(userId, medalId, faceId) {
+      return resource.data.ownerUid == userId &&
+        request.resource.data.ownerUid == resource.data.ownerUid &&
+        resource.data.medalId == medalId &&
+        request.resource.data.medalId == resource.data.medalId &&
+        resource.data.face == faceId &&
+        request.resource.data.face == resource.data.face;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Default deny everything not explicitly matched below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Personal user profile (contains PII: email, displayName, photoURL — strictly owner-only)
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        uidUnchanged() &&
+        isValidUser(request.resource.data, userId);
+      allow update: if isOwner(userId) &&
+        uidNotModified(userId) &&
+        isValidUser(request.resource.data, userId);
+      allow delete: if isOwner(userId);
+
+      // Personal medal metadata collection (strictly owner-only)
+      match /medals/{medalId} {
+        allow read, delete: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidMedal(request.resource.data, medalId, userId);
+        allow update: if isOwner(userId) &&
+          isValidMedal(request.resource.data, medalId, userId) &&
+          isImmutableMedalFieldsPreserved(userId);
+
+        // Medal face texture subcollection ('front' and 'back' documents only)
+        match /faces/{faceId} {
+          allow read, delete: if isOwner(userId) && isValidFaceId(faceId);
+          allow create: if isOwner(userId) &&
+            isValidMedalFace(request.resource.data, userId, medalId, faceId);
+          allow update: if isOwner(userId) &&
+            isValidMedalFace(request.resource.data, userId, medalId, faceId) &&
+            isImmutableMedalFaceFieldsPreserved(userId, medalId, faceId);
+        }
+      }
+    }
+
+    // Public shareable trophy room showcase metadata (get-only for public slugs; list restricted to owner)
+    match /publicShowcases/{slug} {
+      allow get: if isValidSlug(slug) &&
+        resource != null &&
+        (
+          resource.data.isPublic == true ||
+          (isAuthenticated() && resource.data.ownerUid == request.auth.uid)
+        );
+      allow list: if isAuthenticated() && resource.data.ownerUid == request.auth.uid;
+      allow delete: if isAuthenticated() &&
+        resource != null &&
+        resource.data.ownerUid == request.auth.uid;
+      allow create: if isAuthenticated() &&
+        isValidPublicShowcase(request.resource.data, slug, request.auth.uid);
+      allow update: if isAuthenticated() &&
+        resource != null &&
+        resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.ownerUid == resource.data.ownerUid &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.slug == resource.data.slug &&
+        isValidPublicShowcase(request.resource.data, slug, request.auth.uid);
+
+      // Shared medal metadata for a public showcase
+      match /medals/{medalId} {
+        allow read: if isPublicShowcaseReadable(slug);
+        allow delete: if isPublicShowcaseOwner(slug) &&
+          resource != null &&
+          resource.data.ownerUid == request.auth.uid;
+        allow create: if isPublicShowcaseOwner(slug) &&
+          isValidMedal(request.resource.data, medalId, request.auth.uid);
+        allow update: if isPublicShowcaseOwner(slug) &&
+          isValidMedal(request.resource.data, medalId, request.auth.uid) &&
+          isImmutableMedalFieldsPreserved(request.auth.uid);
+
+        // Shared medal face textures ('front' and 'back' documents only)
+        match /faces/{faceId} {
+          allow read: if isValidFaceId(faceId) && isPublicShowcaseReadable(slug);
+          allow delete: if isValidFaceId(faceId) &&
+            isPublicShowcaseOwner(slug) &&
+            resource != null &&
+            resource.data.ownerUid == request.auth.uid;
+          allow create: if isValidFaceId(faceId) &&
+            isPublicShowcaseOwner(slug) &&
+            isValidMedalFace(request.resource.data, request.auth.uid, medalId, faceId);
+          allow update: if isValidFaceId(faceId) &&
+            isPublicShowcaseOwner(slug) &&
+            isValidMedalFace(request.resource.data, request.auth.uid, medalId, faceId) &&
+            isImmutableMedalFaceFieldsPreserved(request.auth.uid, medalId, faceId);
+        }
+      }
+    }
+  }
+}
