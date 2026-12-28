@@ -43,7 +43,7 @@ import {
   type StageCameraPreset,
 } from './components/ShowcaseStage3D'
 import { TrackerSidebar } from './components/TrackerSidebar'
-import { auth, googleProvider } from './firebase/client'
+import { auth, googleProvider, isFirebaseConfigured } from './firebase/client'
 import {
   getTierMeta,
   MEDAL_TIERS,
@@ -54,8 +54,6 @@ import {
   deleteMedal,
   getAllMedals,
   getCloudCachedMedals,
-  hasSeededSamples,
-  markSeededSamples,
   saveMedal,
   saveMedalsBatch,
 } from './storage/medalDb'
@@ -80,7 +78,6 @@ import type {
   ShowcaseLayout,
   ShowcaseTheme,
 } from './types/medal'
-import { buildSampleMedals } from './utils/sampleMedals'
 
 const INITIAL_FILTERS: MedalFilterState = {
   search: '',
@@ -283,14 +280,12 @@ export function App() {
         setIsLoading(true)
         try {
           const existing = await getAllMedals()
-          const alreadySeeded = await hasSeededSamples()
-          if (existing.length === 0 && !alreadySeeded) {
-            const samples = await buildSampleMedals()
-            await saveMedalsBatch(samples)
-            await markSeededSamples(true)
-            if (active) setMedals(samples)
-          } else if (active) {
-            setMedals(existing)
+          const sampleRows = existing.filter((m) => m.isSample)
+          if (sampleRows.length > 0) {
+            await Promise.all(sampleRows.map((m) => deleteMedal(m.id).catch(() => {})))
+          }
+          if (active) {
+            setMedals(isFirebaseConfigured ? [] : existing.filter((m) => !m.isSample))
           }
         } catch (err) {
           console.error(err)
@@ -394,7 +389,7 @@ export function App() {
     if (!auth) return
     try {
       await signOut(auth)
-      showToast('Signed out — switched to local device mode')
+      showToast('Signed out')
     } catch {
       showToast('Failed to sign out cleanly')
     }
@@ -596,19 +591,6 @@ export function App() {
     setMedals((prev) => prev.map((m) => (m.id === updated.id ? updated : m)))
   }
 
-  const handleClearSamples = async () => {
-    const sampleIds = medals.filter((m) => m.isSample).map((m) => m.id)
-    for (const id of sampleIds) {
-      if (authUser) await deleteUserCloudMedal(authUser.uid, id)
-      else await deleteMedal(id)
-    }
-    setMedals((prev) => prev.filter((m) => !m.isSample))
-    if (selectedMedalId && sampleIds.includes(selectedMedalId)) {
-      setSelectedMedalId(null)
-    }
-    showToast('Cleared demo medals')
-  }
-
   const handleExportJson = () => {
     const payload = JSON.stringify({ version: 1, exportedAt: Date.now(), medals }, null, 2)
     const blob = new Blob([payload], { type: 'application/json' })
@@ -738,6 +720,11 @@ export function App() {
   }
 
   const openNewUpload = (file: File | null = null) => {
+    if (!authUser && isFirebaseConfigured) {
+      showToast('Sign in with Google to upload and save your medals')
+      void handleGoogleSignIn()
+      return
+    }
     setEditingMedal(null)
     setDroppedFile(file)
     setForgeModalOpen(true)
@@ -1068,6 +1055,9 @@ export function App() {
             filters={filters}
             selectedMedalId={selectedMedalId}
             readOnly={isPublicView}
+            requiresSignIn={isFirebaseConfigured && !authUser}
+            isSigningIn={isSigningIn}
+            onSignIn={handleGoogleSignIn}
             showMobileClose={!isDesktopViewport}
             onCloseDrawer={() => setSidebarOpen(false)}
             onChangeFilters={setFilters}
@@ -1085,7 +1075,6 @@ export function App() {
             }}
             onExportJson={handleExportJson}
             onImportJson={handleImportJson}
-            onClearSamples={handleClearSamples}
           />
         )}
 
@@ -1145,7 +1134,9 @@ export function App() {
                         ? 'This Trophy Room Has No Medals Yet'
                         : authUser
                           ? 'Your Google Cloud Medal Vault is Empty'
-                          : 'Your 3D Medal Showcase is Ready'
+                          : isFirebaseConfigured
+                            ? 'Sign In to Build Your 3D Vault'
+                            : 'Your 3D Medal Showcase is Ready'
                       : 'No Medals Match Current Filters'}
                 </h3>
                 <p>
@@ -1156,7 +1147,9 @@ export function App() {
                         ? 'Check back later when the athlete publishes medals to this room.'
                         : authUser
                           ? `Signed in as ${authUser.email ?? 'your Google account'}. Upload a medal photo and it will persist across sessions and devices.`
-                          : 'Upload a photo of any medal to turn it into an interactive 3D medallion with custom ribbon, relief embossing, and engraved stats.'
+                          : isFirebaseConfigured
+                            ? 'Sign in with Google to upload your own medal photos, sculpt custom 3D medallions, and save your showcase across devices.'
+                            : 'Upload a photo of any medal to turn it into an interactive 3D medallion with custom ribbon, relief embossing, and engraved stats.'
                       : 'Try clearing search or filter chips, or view all medals.'}
                 </p>
                 <div className="empty-actions">
@@ -1171,13 +1164,29 @@ export function App() {
                   ) : (
                     <>
                       {!isPublicView && (
-                        <button
-                          type="button"
-                          className="btn-primary"
-                          onClick={() => openNewUpload(null)}
-                        >
-                          <Upload size={15} /> Upload Medal Image
-                        </button>
+                        medals.length === 0 && !authUser && isFirebaseConfigured ? (
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            disabled={!authReady || isSigningIn}
+                            onClick={handleGoogleSignIn}
+                          >
+                            {isSigningIn ? (
+                              <Loader2 size={15} className="spin-icon" />
+                            ) : (
+                              <Trophy size={15} />
+                            )}
+                            <span>{isSigningIn ? 'Signing in...' : 'Sign in with Google'}</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            onClick={() => openNewUpload(null)}
+                          >
+                            <Upload size={15} /> Upload Medal Image
+                          </button>
+                        )
                       )}
                       {medals.length > 0 && (
                         <button

@@ -5,6 +5,7 @@ import {
   Download,
   Edit3,
   FolderUp,
+  Loader2,
   Search,
   Sparkles,
   Star,
@@ -21,6 +22,8 @@ interface TrackerSidebarProps {
   filters: MedalFilterState
   selectedMedalId: string | null
   readOnly?: boolean
+  requiresSignIn?: boolean
+  isSigningIn?: boolean
   showMobileClose?: boolean
   onCloseDrawer?: () => void
   onChangeFilters: (next: MedalFilterState) => void
@@ -29,9 +32,9 @@ interface TrackerSidebarProps {
   onDeleteMedal: (id: string) => void
   onToggleFavorite: (medal: MedalRecord) => void
   onOpenUpload: () => void
+  onSignIn?: () => void
   onExportJson: () => void
   onImportJson: (file: File) => void
-  onClearSamples: () => void
 }
 
 export function TrackerSidebar({
@@ -40,6 +43,8 @@ export function TrackerSidebar({
   filters,
   selectedMedalId,
   readOnly = false,
+  requiresSignIn = false,
+  isSigningIn = false,
   showMobileClose = false,
   onCloseDrawer,
   onChangeFilters,
@@ -48,9 +53,9 @@ export function TrackerSidebar({
   onDeleteMedal,
   onToggleFavorite,
   onOpenUpload,
+  onSignIn,
   onExportJson,
   onImportJson,
-  onClearSamples,
 }: TrackerSidebarProps) {
   const [tab, setTab] = useState<'collection' | 'analytics'>('collection')
   const importRef = useRef<HTMLInputElement | null>(null)
@@ -64,8 +69,6 @@ export function TrackerSidebar({
     }
     return [...set].sort((a, b) => b.localeCompare(a))
   }, [allMedals])
-
-  const hasSamples = useMemo(() => allMedals.some((m) => m.isSample), [allMedals])
 
   const stats = useMemo(() => {
     const tierCounts: Record<MedalTier, number> = {
@@ -229,16 +232,6 @@ export function TrackerSidebar({
                 <Star size={12} fill={filters.favoritesOnly ? 'currentColor' : 'none'} />
                 <span>Pinned Only</span>
               </button>
-              {hasSamples && !readOnly && (
-                <button
-                  type="button"
-                  className="text-link"
-                  onClick={onClearSamples}
-                  title="Remove pre-loaded demo medals"
-                >
-                  Clear demo medals
-                </button>
-              )}
             </div>
           </div>
 
@@ -246,11 +239,35 @@ export function TrackerSidebar({
             {filteredMedals.length === 0 ? (
               <div className="empty-list-state">
                 <Sparkles size={24} />
-                <p>No medals match your active filter.</p>
+                <p>
+                  {allMedals.length === 0
+                    ? requiresSignIn
+                      ? 'Sign in with Google to add and save your medals.'
+                      : 'No medals in your vault yet.'
+                    : 'No medals match your active filter.'}
+                </p>
                 {!readOnly && (
-                  <button type="button" className="btn-primary" onClick={onOpenUpload}>
-                    <Upload size={14} /> Upload Medal Image
-                  </button>
+                  allMedals.length === 0 && requiresSignIn && onSignIn ? (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={isSigningIn}
+                      onClick={onSignIn}
+                    >
+                      {isSigningIn ? (
+                        <>
+                          <Loader2 size={14} className="spin-icon" />
+                          <span>Signing in...</span>
+                        </>
+                      ) : (
+                        <span>Sign in with Google</span>
+                      )}
+                    </button>
+                  ) : (
+                    <button type="button" className="btn-primary" onClick={onOpenUpload}>
+                      <Upload size={14} /> Upload Medal Image
+                    </button>
+                  )
                 )}
               </div>
             ) : (
@@ -288,7 +305,6 @@ export function TrackerSidebar({
                           {tierMeta.label.split(' ')[0]}
                         </span>
                         {isDualPhoto && <span className="sample-tag">2-Sided</span>}
-                        {medal.isSample && <span className="sample-tag">Demo</span>}
                         <span className="date-label">{medal.dateEarned}</span>
                       </div>
                       <h4 className="medal-card-title">{medal.title}</h4>
@@ -416,7 +432,7 @@ export function TrackerSidebar({
             </div>
           </div>
 
-          {!readOnly && (
+          {!readOnly && !requiresSignIn && (
             <div className="analytics-section">
               <h5>Vault Backup & Portability</h5>
               <p className="muted-sm">

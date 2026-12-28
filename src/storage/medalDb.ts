@@ -85,26 +85,6 @@ export async function clearAllMedals(): Promise<void> {
   })
 }
 
-export async function hasSeededSamples(): Promise<boolean> {
-  const db = await openDb()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_META, 'readonly')
-    const req = tx.objectStore(STORE_META).get('seeded')
-    req.onsuccess = () => resolve(Boolean(req.result?.value))
-    req.onerror = () => reject(req.error ?? new Error('Failed to read meta'))
-  })
-}
-
-export async function markSeededSamples(value = true): Promise<void> {
-  const db = await openDb()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_META, 'readwrite')
-    tx.objectStore(STORE_META).put({ key: 'seeded', value })
-    tx.oncomplete = () => resolve()
-    tx.onerror = () => reject(tx.error ?? new Error('Failed to update meta'))
-  })
-}
-
 export async function getCloudCachedMedals(uid: string): Promise<MedalRecord[]> {
   const db = await openDb()
   return new Promise((resolve, reject) => {

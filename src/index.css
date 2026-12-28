@@ -3012,6 +3012,10 @@ select {
     font-size: 9px;
   }
 
+  .stage-empty-overlay {
+    padding: 122px 14px 110px;
+  }
+
   .toast-pill {
     top: auto;
     bottom: 94px;
