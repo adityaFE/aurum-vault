@@ -38,6 +38,11 @@ interface ShareVaultModalProps {
   onClose: () => void
 }
 
+function formatDefaultTrophyTitle(user: User | null): string {
+  const firstName = user?.displayName?.trim().split(/\s+/)[0]
+  return firstName ? `${firstName}'s 3D Trophy Room` : 'My 3D Trophy Room'
+}
+
 export function ShareVaultModal({
   authUser,
   medals,
@@ -54,8 +59,7 @@ export function ShareVaultModal({
     existingConfig?.slug ?? (authUser ? suggestDefaultSlug(authUser) : 'my-medals')
   )
   const [displayTitle, setDisplayTitle] = useState<string>(() =>
-    existingConfig?.displayTitle ??
-    `${authUser?.displayName?.split(' ')[0] || 'My'}'s 3D Trophy Room`
+    existingConfig?.displayTitle ?? formatDefaultTrophyTitle(authUser)
   )
   const [subtitle, setSubtitle] = useState<string>(
     () => existingConfig?.subtitle ?? 'Finisher Medals & Milestones'
@@ -64,14 +68,30 @@ export function ShareVaultModal({
   const [layout, setLayout] = useState<ShowcaseLayout>(
     () => existingConfig?.layout ?? currentLayout
   )
+  const [userEditedSlug, setUserEditedSlug] = useState(false)
+  const [userEditedTitle, setUserEditedTitle] = useState(false)
 
-  const [slugStatus, setSlugStatus] = useState<'idle' | 'checking' | 'available' | 'owned' | 'taken' | 'invalid'>(
-    existingConfig ? 'owned' : 'idle'
-  )
+  const [slugStatus, setSlugStatus] = useState<
+    'idle' | 'checking' | 'available' | 'owned' | 'taken' | 'invalid' | 'error'
+  >(existingConfig ? 'owned' : 'idle')
   const [isPublishing, setIsPublishing] = useState(false)
   const [isToggling, setIsToggling] = useState(false)
   const [copied, setCopied] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (existingConfig) {
+      if (!userEditedSlug) setSlugInput(existingConfig.slug)
+      if (!userEditedTitle) setDisplayTitle(existingConfig.displayTitle)
+      setSubtitle(existingConfig.subtitle)
+      setTheme(existingConfig.theme)
+      setLayout(existingConfig.layout)
+      setSlugStatus('owned')
+    } else if (authUser) {
+      if (!userEditedSlug) setSlugInput(suggestDefaultSlug(authUser))
+      if (!userEditedTitle) setDisplayTitle(formatDefaultTrophyTitle(authUser))
+    }
+  }, [existingConfig, authUser, userEditedSlug, userEditedTitle])
 
   useEffect(() => {
     if (!authUser) return
@@ -109,13 +129,15 @@ export function ShareVaultModal({
   const shareUrl = cleanSlug ? buildPublicShareUrl(cleanSlug, shareOrigin) : `${shareOrigin}/u/`
   const isLive = Boolean(existingConfig?.isPublic)
 
-  const handleCopyUrl = async (url = shareUrl) => {
+  const handleCopyUrl = async (url = shareUrl, showFeedbackOnBlocked = true) => {
     try {
       await navigator.clipboard.writeText(url)
       setCopied(true)
       window.setTimeout(() => setCopied(false), 2200)
     } catch {
-      setErrorMsg('Clipboard access blocked — copy the URL directly above.')
+      if (showFeedbackOnBlocked) {
+        setErrorMsg('Clipboard access blocked — copy the URL directly above.')
+      }
     }
   }
 
@@ -146,7 +168,7 @@ export function ShareVaultModal({
         medals,
       })
       onConfigUpdated(published)
-      void handleCopyUrl(buildPublicShareUrl(published.slug, shareOrigin))
+      void handleCopyUrl(buildPublicShareUrl(published.slug, shareOrigin), false)
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to publish showcase')
     } finally {
@@ -271,12 +293,16 @@ export function ShareVaultModal({
                   {slugStatus === 'owned' && 'Your handle'}
                   {slugStatus === 'taken' && 'Already taken'}
                   {slugStatus === 'invalid' && '3–40 a–z, 0–9, hyphens'}
+                  {slugStatus === 'error' && 'Unable to check right now'}
                 </span>
               </div>
               <input
                 type="text"
                 value={slugInput}
-                onChange={(e) => setSlugInput(e.target.value)}
+                onChange={(e) => {
+                  setUserEditedSlug(true)
+                  setSlugInput(e.target.value)
+                }}
                 placeholder="e.g. aditya-medals"
               />
             </div>
@@ -289,7 +315,10 @@ export function ShareVaultModal({
                   required
                   maxLength={120}
                   value={displayTitle}
-                  onChange={(e) => setDisplayTitle(e.target.value)}
+                  onChange={(e) => {
+                    setUserEditedTitle(true)
+                    setDisplayTitle(e.target.value)
+                  }}
                   placeholder="Aditya's 3D Medal Vault"
                 />
               </label>
@@ -369,7 +398,8 @@ export function ShareVaultModal({
                     isToggling ||
                     slugStatus === 'taken' ||
                     slugStatus === 'invalid' ||
-                    slugStatus === 'checking'
+                    slugStatus === 'checking' ||
+                    slugStatus === 'error'
                   }
                 >
                   {isPublishing ? (

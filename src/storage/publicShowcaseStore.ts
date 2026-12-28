@@ -105,11 +105,11 @@ export async function getOwnerPublicShowcase(
   return snap.docs[0].data() as PublicShowcaseConfig
 }
 
-/** Checks whether a desired handle slug is free, already owned by `uid`, or taken. */
+/** Checks whether a desired handle slug is free, already owned by `uid`, taken, or errored. */
 export async function checkSlugAvailability(
   uid: string,
   slug: string
-): Promise<'available' | 'owned' | 'taken'> {
+): Promise<'available' | 'owned' | 'taken' | 'error'> {
   if (!isValidShowcaseSlug(slug)) return 'taken'
   try {
     const db = requireFirestoreDb()
@@ -117,9 +117,16 @@ export async function checkSlugAvailability(
     if (!snap.exists()) return 'available'
     const data = snap.data() as Partial<PublicShowcaseConfig>
     return data.ownerUid === uid ? 'owned' : 'taken'
-  } catch {
-    // Firestore throws permission-denied if an existing private showcase belongs to another user
-    return 'taken'
+  } catch (err: unknown) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : ''
+    if (code === 'permission-denied') {
+      // Firestore throws permission-denied if an existing private showcase belongs to another user
+      return 'taken'
+    }
+    return 'error'
   }
 }
 
@@ -225,15 +232,37 @@ export async function publishPublicShowcase(params: {
     throw new Error('Handle must be 3–40 lowercase letters, numbers, or hyphens.')
   }
 
-  const status = await checkSlugAvailability(user.uid, cleanSlug)
-  if (status === 'taken') {
-    throw new Error(`Handle "${cleanSlug}" is already claimed. Choose another handle.`)
+  const db = requireFirestoreDb()
+  let existingOwnedCreatedAt: number | null = null
+  try {
+    const snap = await getDoc(doc(db, 'publicShowcases', cleanSlug))
+    if (snap.exists()) {
+      const data = snap.data() as Partial<PublicShowcaseConfig>
+      if (data.ownerUid !== user.uid) {
+        throw new Error(`Handle "${cleanSlug}" is already claimed. Choose another handle.`)
+      }
+      if (typeof data.createdAt === 'number' && data.createdAt > 0) {
+        existingOwnedCreatedAt = data.createdAt
+      }
+    }
+  } catch (err: unknown) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : ''
+    if (code === 'permission-denied') {
+      throw new Error(`Handle "${cleanSlug}" is already claimed. Choose another handle.`)
+    }
+    if (err instanceof Error && err.message.includes('already claimed')) {
+      throw err
+    }
   }
 
   const boundedMedals = medals.slice(0, 500)
   const now = Date.now()
-  const isSameSlug = previousConfig?.slug === cleanSlug
-  const createdAt = isSameSlug ? previousConfig.createdAt : now
+  const createdAt =
+    existingOwnedCreatedAt ??
+    (previousConfig?.slug === cleanSlug ? previousConfig.createdAt : now)
   const updatedAt = Math.max(createdAt, now)
 
   const configDoc: PublicShowcaseConfig = {
@@ -250,7 +279,6 @@ export async function publishPublicShowcase(params: {
   }
 
   // Must write parent document first so subcollection security rules see parent.ownerUid
-  const db = requireFirestoreDb()
   await setDoc(doc(db, 'publicShowcases', cleanSlug), configDoc)
 
   const existingSnap = await getDocs(collection(db, 'publicShowcases', cleanSlug, 'medals'))

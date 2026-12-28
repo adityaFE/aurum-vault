@@ -397,9 +397,11 @@ service cloud.firestore {
 
     // Public shareable trophy room showcase metadata (get-only for public slugs; list restricted to owner)
     match /publicShowcases/{slug} {
+      // Allow existence checks and clean 404 lookups on valid unclaimed slugs (resource == null);
+      // restrict existing documents to published showcases or their authenticated owner.
       allow get: if isValidSlug(slug) &&
-        resource != null &&
         (
+          resource == null ||
           resource.data.isPublic == true ||
           (isAuthenticated() && resource.data.ownerUid == request.auth.uid)
         );
@@ -421,8 +423,7 @@ service cloud.firestore {
       match /medals/{medalId} {
         allow read: if isPublicShowcaseReadable(slug);
         allow delete: if isPublicShowcaseOwner(slug) &&
-          resource != null &&
-          resource.data.ownerUid == request.auth.uid;
+          (resource == null || resource.data.ownerUid == request.auth.uid);
         allow create: if isPublicShowcaseOwner(slug) &&
           isValidMedal(request.resource.data, medalId, request.auth.uid);
         allow update: if isPublicShowcaseOwner(slug) &&
@@ -434,8 +435,7 @@ service cloud.firestore {
           allow read: if isValidFaceId(faceId) && isPublicShowcaseReadable(slug);
           allow delete: if isValidFaceId(faceId) &&
             isPublicShowcaseOwner(slug) &&
-            resource != null &&
-            resource.data.ownerUid == request.auth.uid;
+            (resource == null || resource.data.ownerUid == request.auth.uid);
           allow create: if isValidFaceId(faceId) &&
             isPublicShowcaseOwner(slug) &&
             isValidMedalFace(request.resource.data, request.auth.uid, medalId, faceId);
