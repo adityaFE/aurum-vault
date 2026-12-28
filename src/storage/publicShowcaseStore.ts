@@ -150,6 +150,25 @@ async function deletePublicShowcaseTree(slug: string): Promise<void> {
   await deleteDoc(doc(db, 'publicShowcases', slug)).catch(() => {})
 }
 
+function formatStageError(stage: string, err: unknown): Error {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code)
+      : ''
+  const base = err instanceof Error ? err.message : String(err)
+  const suffix = code ? ` [${code}]` : ''
+  return new Error(`${stage}: ${base}${suffix}`)
+}
+
+async function runStage<T>(stage: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn()
+  } catch (err) {
+    console.error(`[Aurum Share] Failed at ${stage}`, err)
+    throw formatStageError(stage, err)
+  }
+}
+
 async function writeSinglePublicMedal(
   uid: string,
   slug: string,
@@ -179,10 +198,14 @@ async function writeSinglePublicMedal(
   }
 
   const writes: Promise<unknown>[] = [
-    setDoc(doc(db, 'publicShowcases', slug, 'medals', cleanMeta.id), cleanMeta),
-    setDoc(
-      doc(db, 'publicShowcases', slug, 'medals', cleanMeta.id, 'faces', 'front'),
-      frontDoc
+    runStage(`medal(${cleanMeta.title}) metadata write`, () =>
+      setDoc(doc(db, 'publicShowcases', slug, 'medals', cleanMeta.id), cleanMeta)
+    ),
+    runStage(`medal(${cleanMeta.title}) front face write`, () =>
+      setDoc(
+        doc(db, 'publicShowcases', slug, 'medals', cleanMeta.id, 'faces', 'front'),
+        frontDoc
+      )
     ),
   ]
 
@@ -196,9 +219,11 @@ async function writeSinglePublicMedal(
       updatedAt: cleanMeta.updatedAt,
     }
     writes.push(
-      setDoc(
-        doc(db, 'publicShowcases', slug, 'medals', cleanMeta.id, 'faces', 'back'),
-        backDoc
+      runStage(`medal(${cleanMeta.title}) back face write`, () =>
+        setDoc(
+          doc(db, 'publicShowcases', slug, 'medals', cleanMeta.id, 'faces', 'back'),
+          backDoc
+        )
       )
     )
   } else {
@@ -279,9 +304,13 @@ export async function publishPublicShowcase(params: {
   }
 
   // Must write parent document first so subcollection security rules see parent.ownerUid
-  await setDoc(doc(db, 'publicShowcases', cleanSlug), configDoc)
+  await runStage(`publicShowcases/${cleanSlug} write`, () =>
+    setDoc(doc(db, 'publicShowcases', cleanSlug), configDoc)
+  )
 
-  const existingSnap = await getDocs(collection(db, 'publicShowcases', cleanSlug, 'medals'))
+  const existingSnap = await runStage(`publicShowcases/${cleanSlug}/medals list`, () =>
+    getDocs(collection(db, 'publicShowcases', cleanSlug, 'medals'))
+  )
   const nextIds = new Set(boundedMedals.map((m) => m.id))
   const staleDeletes = existingSnap.docs
     .filter((d) => !nextIds.has(d.id))
@@ -290,7 +319,7 @@ export async function publishPublicShowcase(params: {
   await Promise.all([
     ...staleDeletes,
     ...boundedMedals.map((m) => writeSinglePublicMedal(user.uid, cleanSlug, m)),
-    syncUserProfile(user, cleanSlug),
+    runStage(`users/${user.uid} profile sync`, () => syncUserProfile(user, cleanSlug)),
   ])
 
   if (previousConfig && previousConfig.slug !== cleanSlug) {
